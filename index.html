@@ -1,0 +1,874 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Rosa en Cáliz</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+  }
+  canvas {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    touch-action: none;
+    cursor: grab;
+  }
+  canvas:active { cursor: grabbing; }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Animación 3D WebGL de una rosa en forma de cáliz en llamas"></canvas>
+<script>
+(() => {
+  const cv = document.getElementById('c');
+  const gl = cv.getContext('webgl', { antialias: true, alpha: false });
+  if (!gl) {
+    document.body.insertAdjacentHTML('beforeend',
+      '<p style="color:#fff;padding:24px;font-family:sans-serif;text-align:center">Tu navegador no soporta WebGL.</p>'
+    );
+    return;
+  }
+
+  // PRNG determinista (Mulberry32)
+  let seed = 4206;
+  const R = () => {
+    seed |= 0;
+    seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+
+  // Utilidades vectoriales 3D
+  const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const sc = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const len = a => Math.hypot(a[0], a[1], a[2]);
+  const nrm = a => { const l = len(a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+  const crs = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+  const basis = n => { const u = nrm(crs(n, Math.abs(n[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0])); return [u, crs(n, u)]; };
+  const sphere = () => { const z = R() * 2 - 1, a = R() * 6.2832, r = Math.sqrt(1 - z * z); return [r * Math.cos(a), z, r * Math.sin(a)]; };
+
+  // Rotación local de la cabeza de la rosa para mostrar el corazón espiral igual que el boceto
+  const TILT_X = 0.34; // inclinada ligeramente hacia la cámara
+  const TILT_Z = 0.08;
+  const rotateHead = (p, origin) => {
+    let x = p[0] - origin[0], y = p[1] - origin[1], z = p[2] - origin[2];
+    const cx = Math.cos(TILT_X), sx = Math.sin(TILT_X);
+    let y1 = cx * y - sx * z, z1 = sx * y + cx * z;
+    const cz = Math.cos(TILT_Z), sz = Math.sin(TILT_Z);
+    let x2 = cz * x - sz * y1, y2 = sz * x + cz * y1;
+    return [origin[0] + x2, origin[1] + y2, origin[2] + z1];
+  };
+
+  // Spline Catmull-Rom
+  const cr3 = (p0, p1, p2, p3, t) => {
+    const t2 = t * t, t3 = t2 * t;
+    return [0, 1, 2].map(k => 0.5 * (
+      2 * p1[k] +
+      (-p0[k] + p2[k]) * t +
+      (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * t2 +
+      (-p0[k] + 3 * p1[k] - 3 * p2[k] + p3[k]) * t3
+    ));
+  };
+  const spline = (P, step = 0.008) => {
+    const out = [];
+    for (let i = 0; i < P.length - 1; i++) {
+      const p0 = P[Math.max(0, i - 1)], p1 = P[i], p2 = P[i + 1], p3 = P[Math.min(P.length - 1, i + 2)];
+      const m = Math.max(2, Math.ceil(len(sub(p2, p1)) / step));
+      for (let j = 0; j < m; j++) out.push(cr3(p0, p1, p2, p3, j / m));
+    }
+    out.push(P[P.length - 1]);
+    return out;
+  };
+
+  // Buffers WebGL
+  const S = [], L = [], G = [], S2 = [], L2 = [], G2 = [];
+  let B = 0, UT = -9;
+
+  const pt = (p, c, s, a = 1, f = p) => {
+    S.push(p[0], p[1], p[2], c[0], c[1], c[2], a, s, R(), B);
+    S2.push(f[0], f[1], f[2], UT);
+  };
+  const gp = (p, c, s, a, f = p) => {
+    G.push(p[0], p[1], p[2], c[0], c[1], c[2], a, s, R(), B);
+    G2.push(f[0], f[1], f[2], UT);
+  };
+  const ln = (p, q, c, a, fp = p, fq = q) => {
+    const ph = R();
+    L.push(
+      p[0], p[1], p[2], c[0], c[1], c[2], a, 1, ph, B,
+      q[0], q[1], q[2], c[0], c[1], c[2], a, 1, ph, B
+    );
+    L2.push(fp[0], fp[1], fp[2], UT, fq[0], fq[1], fq[2], UT);
+  };
+  const put = (p, c, s, a, b, ph = R()) => {
+    S.push(p[0], p[1], p[2], c[0], c[1], c[2], a, s, ph, b);
+    S2.push(p[0], p[1], p[2], -9);
+  };
+
+  const PY = -1.3;
+  const LDIR = nrm([0.3, 0.72, -0.65]);
+
+  // Paleta rojo vivo ardiente (sombra carmesí oscura -> escarlata intenso -> naranja fuego -> ámbar/blanco)
+  const DARK_RED   = [0.14, 0.008, 0.012];
+  const DEEP_CRIM  = [0.46, 0.018, 0.024];
+  const VIVID_RED  = [0.97, 0.055, 0.045];
+  const BRIGHT_RED = [1.00, 0.14, 0.05];
+  const EMBER_ORG  = [1.00, 0.36, 0.04];
+  const FLAME_GLD  = [1.00, 0.76, 0.16];
+  const FLAME_HOT  = [1.00, 0.94, 0.68];
+
+  const STEM_DARK  = [0.09, 0.02, 0.02];
+  const STEM_EDGE  = [0.38, 0.05, 0.04];
+  const LEAF_DARK  = [0.08, 0.022, 0.022];
+  const LEAF_MID   = [0.26, 0.048, 0.042];
+
+  /**
+   * Pétalo puntiagudo/dentado fiel al boceto:
+   * - Forma ancha en copa inferior que se afila en puntas agudas como lenguas de fuego.
+   * - Se abre desde un capullo cerrado (Pc) hacia la posición final (P).
+   */
+  function buildSketchPetal(origin, layerIdx, totalLayers, angle, scale, birthBase, density) {
+    const tL = layerIdx / (totalLayers - 1); // 0 = espiral central, 1 = pétalos externos puntiagudos
+    const ca = Math.cos(angle), sa = Math.sin(angle);
+    const rad = [ca, 0, sa];
+    const tan = [-sa, 0, ca];
+
+    // Forma exuberante, redondeada en la base y muy afilada en los bordes/puntas (igual al dibujo)
+    const baseR = (0.012 + 0.115 * Math.pow(tL, 1.05)) * scale;
+    const height = (0.24 + 0.34 * Math.pow(tL, 0.85)) * scale * (0.92 + R() * 0.16);
+    const flare = (0.03 + 0.38 * Math.pow(tL, 1.25)) * scale;
+    const widthMax = (0.075 + 0.21 * Math.pow(tL, 0.78)) * scale;
+    const sharpCurl = (0.02 + 0.19 * Math.pow(tL, 1.5)) * scale;
+    const jagPh = R() * 6.2832;
+    const tipSkew = (R() - 0.5) * 0.18;
+
+    const evalLocal = (u, v, closed = 0) => {
+      // Muescas y bordes quebrados / flameados como en el dibujo a lápiz
+      const jag = 1 + 0.16 * Math.sin(u * 13 + jagPh) * Math.pow(u, 0.8) * (Math.abs(v) > 0.5 ? 1 : 0.25);
+      // Punta aguda tipo diente/llama en u -> 1
+      const wProfile = Math.sin(Math.PI * Math.pow(u, 0.55)) * Math.pow(1 - u * 0.78, 0.52) * jag;
+      const w = v * widthMax * wProfile * (1 - 0.56 * closed) + tipSkew * u * widthMax;
+
+      // En forma de cáliz abombado abajo que se curva hacia afuera en punta aguda arriba
+      const belly = Math.sin(u * Math.PI * 0.88);
+      const openR = baseR + flare * Math.pow(u, 0.92) * belly + sharpCurl * Math.pow(Math.max(0, u - 0.62) / 0.38, 1.8);
+      const closedR = baseR * 0.32 + (0.024 + 0.048 * tL) * scale * Math.sin(u * 1.6);
+      const r = openR + (closedR - openR) * closed;
+
+      // Concavidad pronunciada en cada pétalo
+      const bowl = (1 - v * v) * (0.032 + 0.068 * tL) * scale * Math.sin(u * Math.PI);
+      const tipFlameY = Math.pow(u, 1.8) * (0.06 + 0.11 * tL) * scale * (1 - Math.abs(v) * 0.85);
+      const tipDroop = Math.pow(u, 3.2) * (0.03 + 0.075 * tL) * scale * (1 - closed) * (tL > 0.7 ? 1 : 0.3);
+
+      const y = u * height * (1 - 0.06 * closed) + tipFlameY - tipDroop - (0.05 * tL * scale);
+      const rTot = r + bowl;
+
+      return rotateHead([
+        origin[0] + rad[0] * rTot + tan[0] * w,
+        origin[1] + y,
+        origin[2] + rad[2] * rTot + tan[2] * w
+      ], origin);
+    };
+
+    const P = (u, v) => evalLocal(u, v, 0);
+    const Pc = (u, v) => evalLocal(u, v, 0.93);
+
+    // Acto 2: despliegue escalonado de pétalos desde el corazón hacia afuera
+    UT = birthBase + 1.05 + tL * 0.9 + R() * 0.14;
+
+    const count = Math.round((420 + 540 * tL) * density);
+    for (let j = 0; j < count; j++) {
+      const u = Math.pow(R(), 0.7);
+      const v = R() * 2 - 1;
+      const e = Math.abs(v);
+      const p = P(u, v);
+      const pc = Pc(u, v);
+
+      const du = sub(P(Math.min(1, u + 0.03), v), P(Math.max(0, u - 0.03), v));
+      const dv = sub(P(u, Math.min(1, v + 0.06)), P(u, Math.max(-1, v - 0.06)));
+      const nn = nrm(crs(du, dv));
+      const dl = Math.abs(dot(nn, LDIR));
+      const sp = Math.pow(dl, 10);
+
+      // Sombreado intenso tipo dibujo a lápiz convertido en fuego rojo vivo
+      let c = mix(DARK_RED, DEEP_CRIM, 0.18 + 0.58 * dl);
+      c = mix(c, VIVID_RED, Math.pow(u, 0.85) * (0.48 + 0.5 * dl));
+      c = mix(c, BRIGHT_RED, Math.pow(u, 1.55) * 0.6);
+
+      // Trazos/sombreado radial marcado (estilo grafito del boceto)
+      const sketchLine = Math.sin(v * 20 + u * 8 + jagPh);
+      if (sketchLine > 0.58 && e < 0.84) c = sc(c, 0.45);
+      if (u < 0.24) c = mix(DARK_RED, c, u / 0.24);
+
+      const edgeHeat = Math.max(
+        Math.max(0, (e - 0.75) / 0.25),
+        Math.max(0, (u - 0.76) / 0.24)
+      );
+      if (edgeHeat > 0) {
+        c = mix(c, EMBER_ORG, edgeHeat * 0.82);
+        c = mix(c, FLAME_GLD, Math.pow(edgeHeat, 2.0) * 0.7);
+      }
+      c = add(c, [sp * 0.48, sp * 0.15, sp * 0.05]);
+
+      B = birthBase + tL * 0.32 + u * 0.42;
+      pt(p, c, 1.7 + R() * 0.8, edgeHeat > 0.28 ? 1.55 : 0.98, pc);
+    }
+
+    // Contornos fuertes y afilados (reproducen las líneas marcadas del dibujo)
+    B = birthBase + 0.18 + tL * 0.32;
+    for (const sg of [-1, 1]) {
+      let pp = P(0, sg), qp = Pc(0, sg);
+      for (let j = 1; j <= 18; j++) {
+        const u = j / 18;
+        const np = P(u, sg), nq = Pc(u, sg);
+        const col = u < 0.5 ? mix(VIVID_RED, EMBER_ORG, u / 0.5) : mix(EMBER_ORG, FLAME_GLD, (u - 0.5) / 0.5);
+        ln(pp, np, col, 0.52 + 0.25 * u, qp, nq);
+        pp = np; qp = nq;
+      }
+    }
+    // Nervaduras internas marcadas como trazos de lápiz
+    for (const vLine of [-0.45, 0, 0.45]) {
+      let pp = P(0.08, vLine), qp = Pc(0.08, vLine);
+      for (let j = 2; j <= 14; j++) {
+        const u = j / 14;
+        const np = P(u, vLine), nq = Pc(u, vLine);
+        ln(pp, np, mix(DEEP_CRIM, BRIGHT_RED, u), 0.22, qp, nq);
+        pp = np; qp = nq;
+      }
+    }
+    for (let h = 0; h < 3; h++) {
+      const u = 0.5 + R() * 0.48, v = (R() - 0.5) * 1.4;
+      gp(P(u, v), mix(VIVID_RED, EMBER_ORG, u), 24 + R() * 16, 0.055, Pc(u, v));
+    }
+  }
+
+  /**
+   * Construye la rosa exactamente con la estructura del dibujo:
+   * 1. Corazón espiral apretado al centro.
+   * 2. 5 capas exuberantes de pétalos agudos flameados.
+   * 3. Sépalos largos y curvados (destacando el grande hacia la izquierda y los de la derecha)
+   *    con púas/pelillos finos cayendo en la unión con el tallo.
+   * 4. Corona de llamas altas y onduladas subiendo detrás y alrededor de toda la rosa.
+   */
+  function sketchRose(origin, scale = 1.0, birthBase = 1.08, density = 1.0) {
+    // Corazón espiral central (muy visible en la foto)
+    UT = birthBase + 0.85;
+    for (let i = 0; i < 650 * density; i++) {
+      const t = i / (650 * density);
+      const a = t * 18.0;
+      const r = (0.01 + 0.085 * t) * scale;
+      const y = (0.16 + 0.14 * (1 - t) + Math.sin(a * 0.5) * 0.015) * scale;
+      const pOpen = rotateHead([origin[0] + Math.cos(a) * r, origin[1] + y, origin[2] + Math.sin(a) * r], origin);
+      const pClos = rotateHead([origin[0] + Math.cos(a) * r * 0.45, origin[1] + y * 0.92, origin[2] + Math.sin(a) * r * 0.45], origin);
+      B = birthBase + t * 0.35;
+      pt(pOpen, mix(DARK_RED, mix(VIVID_RED, FLAME_GLD, t * 0.5), 0.3 + 0.7 * t), 1.75, 1.35, pClos);
+    }
+
+    // Receptáculo / base redondeada del cáliz
+    UT = -9;
+    for (let i = 0; i < 850 * density; i++) {
+      const t = R(), a = R() * 6.2832;
+      const r = (0.04 + 0.24 * Math.pow(t, 0.78)) * scale;
+      const y = (-0.22 + t * 0.20) * scale;
+      const p = rotateHead([origin[0] + Math.cos(a) * r, origin[1] + y, origin[2] + Math.sin(a) * r], origin);
+      const lit = Math.max(0, dot(nrm([Math.cos(a), 0.15, Math.sin(a)]), LDIR));
+      B = birthBase - 0.16 + t * 0.26;
+      pt(p, mix(DARK_RED, DEEP_CRIM, 0.25 + 0.7 * lit), 1.7);
+    }
+
+    // 5 capas de pétalos frondosos y afilados en espiral
+    const layers = [
+      { n: 5, off: 0.1 },
+      { n: 6, off: 0.72 },
+      { n: 7, off: 0.35 },
+      { n: 8, off: 0.95 },
+      { n: 9, off: 0.52 }
+    ];
+    layers.forEach((layer, li) => {
+      for (let k = 0; k < layer.n; k++) {
+        const ang = layer.off + (k / layer.n) * 6.2832 + (R() - 0.5) * 0.16;
+        const baseY = origin[1] - 0.05 * scale * (li / layers.length);
+        buildSketchPetal([origin[0], baseY, origin[2]], li, layers.length, ang, scale * (0.94 + li * 0.055), birthBase, density);
+      }
+    });
+
+    // Sépalos exactos del boceto: el largo curvado hacia la izquierda + los de la derecha + frontales
+    const sepalSpecs = [
+      { ang: Math.PI + 0.12, L: 0.92, droop: 0.24, w: 0.068, bend: -0.06 }, // sépalo largo izquierda (icónico en la foto)
+      { ang: Math.PI - 0.38, L: 0.62, droop: 0.20, w: 0.052, bend:  0.04 },
+      { ang: 0.12,           L: 0.76, droop: 0.14, w: 0.058, bend:  0.08 }, // sépalo largo derecha
+      { ang: -0.45,          L: 0.58, droop: 0.18, w: 0.050, bend:  0.02 },
+      { ang: 1.55,           L: 0.52, droop: 0.22, w: 0.048, bend:  0.00 },
+      { ang: -1.65,          L: 0.54, droop: 0.22, w: 0.048, bend:  0.00 },
+      { ang: 2.35,           L: 0.58, droop: 0.20, w: 0.050, bend: -0.03 }
+    ];
+    UT = birthBase + 0.95;
+    sepalSpecs.forEach(sp => {
+      const rad = [Math.cos(sp.ang), 0, Math.sin(sp.ang)];
+      const tan = [-Math.sin(sp.ang), 0, Math.cos(sp.ang)];
+      const evalS = (t, w, closed = 0) => {
+        const hw = (sp.w * Math.pow(1 - t, 0.85) + 0.003) * scale;
+        const r = (0.09 + t * sp.L * (1 - 0.65 * closed)) * scale;
+        const y = (-0.14 - sp.droop * Math.pow(t, 1.35) + sp.bend * Math.sin(t * 3.14) + closed * t * 0.32) * scale;
+        return rotateHead([
+          origin[0] + rad[0] * r + tan[0] * w * hw,
+          origin[1] + y,
+          origin[2] + rad[2] * r + tan[2] * w * hw
+        ], origin);
+      };
+      for (let j = 0; j < 200 * density; j++) {
+        const t = Math.pow(R(), 0.78), w = R() * 2 - 1;
+        B = birthBase + 0.15 + t * 0.32;
+        pt(evalS(t, w, 0), mix(STEM_DARK, mix(DEEP_CRIM, EMBER_ORG, t), t * 0.65 + (Math.abs(w) > 0.72 ? 0.3 : 0)), 1.6, t > 0.62 ? 1.48 : 0.95, evalS(t, w, 0.9));
+      }
+      let pp = evalS(0, 0, 0), qp = evalS(0, 0, 0.9);
+      for (let j = 1; j <= 16; j++) {
+        const t = j / 16, np = evalS(t, 0, 0), nq = evalS(t, 0, 0.9);
+        B = birthBase + 0.25 + t * 0.25;
+        ln(pp, np, mix(STEM_EDGE, EMBER_ORG, t * 0.9), 0.45, qp, nq);
+        pp = np; qp = nq;
+      }
+    });
+
+    // Filamentos / púas finas curvas bajo la base de la flor (fieles al dibujo)
+    UT = -9;
+    for (let k = 0; k < 14; k++) {
+      const side = (k % 2 === 0 ? -1 : 1) * (0.4 + R() * 0.6);
+      const zOff = (R() - 0.5) * 0.18;
+      const p0 = [origin[0] + side * 0.10 * scale, origin[1] - 0.18 * scale, origin[2] + zOff];
+      const lenW = (0.18 + R() * 0.26) * scale;
+      let prev = p0;
+      for (let j = 1; j <= 10; j++) {
+        const t = j / 10;
+        const q = [
+          p0[0] + side * lenW * t * 0.95,
+          p0[1] - lenW * Math.sin(t * 1.4) * 0.65,
+          p0[2] + Math.sin(t * 3.14) * 0.03
+        ];
+        B = birthBase + 0.3 + t * 0.3;
+        ln(prev, q, mix(STEM_EDGE, VIVID_RED, t * 0.8), 0.48 * (1 - t * 0.35));
+        prev = q;
+      }
+    }
+
+    // ACTO 3: Llamas vivas grandes y onduladas abrazando la corona de la rosa (como en el boceto)
+    const ignitionStart = birthBase + 2.05;
+    const numFlames = Math.round(78 * density);
+    for (let f = 0; f < numFlames; f++) {
+      const arcPos = R();
+      const ang = arcPos * 6.2832;
+      const backBias = Math.sin(ang) > 0 ? 1.18 : 0.88; // más densas y altas detrás de la rosa como en el dibujo
+      const r0 = (0.28 + R() * 0.32) * scale;
+      const y0 = origin[1] + (0.04 + R() * 0.34) * scale;
+      const hFlame = (0.48 + R() * 0.72) * scale * backBias;
+      const flamePh = R();
+      const swayAmp = (0.06 + R() * 0.10) * scale;
+
+      let prev = null;
+      const steps = 20;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const rr = r0 + Math.sin(t * 3.0) * 0.07 * scale - t * 0.14 * scale;
+        const q = [
+          origin[0] + Math.cos(ang) * rr + Math.sin(t * 6.2 + flamePh * 10) * swayAmp * t,
+          y0 + t * hFlame,
+          origin[2] + Math.sin(ang) * rr * 0.8 + Math.cos(t * 5.4 + flamePh * 10) * swayAmp * t + 0.08 * scale
+        ];
+        let col;
+        if (t < 0.22) col = mix(FLAME_HOT, FLAME_GLD, t / 0.22);
+        else if (t < 0.52) col = mix(FLAME_GLD, EMBER_ORG, (t - 0.22) / 0.30);
+        else if (t < 0.80) col = mix(EMBER_ORG, VIVID_RED, (t - 0.52) / 0.28);
+        else col = mix(VIVID_RED, DARK_RED, (t - 0.80) / 0.20);
+
+        const aFlame = -6.0 - t;
+        B = ignitionStart + flamePh * 0.45 + t * 0.35;
+        if (prev) {
+          L.push(prev[0], prev[1], prev[2], col[0], col[1], col[2], aFlame, 1, flamePh, B,
+                 q[0], q[1], q[2], col[0], col[1], col[2], aFlame, 1, flamePh, B);
+          L2.push(prev[0], prev[1], prev[2], -9, q[0], q[1], q[2], -9);
+        }
+        if (i % 2 === 0) {
+          S.push(q[0], q[1], q[2], col[0], col[1], col[2], aFlame, 2.0 + (1 - t) * 1.4, flamePh, B);
+          S2.push(q[0], q[1], q[2], -9);
+        }
+        if (i % 5 === 0) {
+          G.push(q[0], q[1], q[2], col[0], col[1], col[2], aFlame, 28 + (1 - t) * 28, flamePh, B);
+          G2.push(q[0], q[1], q[2], -9);
+        }
+        prev = q;
+      }
+    }
+
+    // Halos intensos de fuego
+    B = birthBase + 0.5;
+    gp([origin[0], origin[1] + 0.14 * scale, origin[2]], VIVID_RED, 210 * scale, 0.15);
+    B = ignitionStart;
+    gp([origin[0], origin[1] + 0.26 * scale, origin[2]], EMBER_ORG, 145 * scale, 0.14);
+    gp([origin[0], origin[1] + 0.44 * scale, origin[2]], FLAME_GLD, 75 * scale, 0.11);
+  }
+
+  /**
+   * Tallo grueso con espinas/púas agresivas a ambos lados (igual al dibujo)
+   */
+  function thornyStem(pts, birthStart, dur, thickness) {
+    const n = pts.length;
+    for (let i = 1; i < n; i++) {
+      const t = i / n;
+      B = birthStart + t * dur;
+      ln(pts[i - 1], pts[i], mix(STEM_DARK, STEM_EDGE, t), 0.65);
+
+      for (let j = 0; j < 7; j++) {
+        pt(add(pts[i], sc(sphere(), thickness * (1.08 - t * 0.18))), mix(STEM_DARK, STEM_EDGE, R() * (0.4 + 0.6 * t)), 1.85);
+      }
+
+      // Espinas densas y afiladas en ambos lados del tallo
+      if (i % 6 === 2 && t > 0.06 && t < 0.96) {
+        const side = (i % 12 === 2) ? -1 : 1;
+        const dir = nrm([side * (0.75 + R() * 0.35), 0.35 + R() * 0.4, (R() - 0.5) * 0.35]);
+        const base = pts[i];
+        const tip = add(base, sc(dir, 0.08 + R() * 0.085));
+        ln(base, tip, mix(STEM_EDGE, BRIGHT_RED, 0.72), 0.62);
+        for (let k = 0; k < 10; k++) {
+          const u = k / 10;
+          pt(add(mix(base, tip, u), sc(sphere(), 0.009 * (1 - u))), mix(STEM_DARK, VIVID_RED, u * 0.85), 1.55);
+        }
+      }
+      if (i % 16 === 0) gp(pts[i], DEEP_CRIM, 22, 0.05);
+    }
+  }
+
+  /**
+   * Hojas con la posición y forma exacta del boceto (izquierda hacia arriba, derecha horizontal)
+   */
+  function sketchLeaf(base, dir, length, maxW, birthBase) {
+    dir = nrm(dir);
+    const cam = [0, 0.15, -1];
+    const nv = nrm(sub(cam, sc(dir, dot(cam, dir))));
+    const side = nrm(crs(nv, dir));
+
+    const petEnd = add(base, sc(dir, 0.04));
+    B = birthBase;
+    ln(base, petEnd, STEM_EDGE, 0.5);
+
+    const at = (t, w) => {
+      const arch = Math.sin(t * 3.14) * 0.032 - t * t * 0.05;
+      return add(add(add(petEnd, sc(dir, t * length)), sc(side, w)), sc(nv, arch - w * w * 1.4));
+    };
+
+    UT = birthBase + 0.35;
+    for (let j = 0; j < 1300; j++) {
+      const t = R();
+      const teeth = 1 + 0.1 * Math.sin(t * 26);
+      const hw = maxW * Math.sin(Math.PI * Math.pow(t, 0.62)) * (1 - 0.15 * t) * teeth;
+      const w = (R() * 2 - 1) * hw;
+      const e = Math.abs(w) / (hw || 1);
+      B = birthBase + 0.08 + t * 0.42;
+      const col = e < 0.06 ? VIVID_RED : (e > 0.85 ? mix(DEEP_CRIM, EMBER_ORG, t * 0.78) : mix(LEAF_DARK, LEAF_MID, 0.3 + (1 - e) * 0.55));
+      pt(at(t, w), col, 1.85, e > 0.85 ? 1.42 : 0.96, at(t * 0.25, w * 0.12));
+    }
+
+    B = birthBase + 0.5;
+    for (let j = 0; j <= 20; j++) {
+      const t = j / 20, t2 = Math.min(1, t + 0.05);
+      const hw = maxW * Math.sin(Math.PI * Math.pow(t, 0.62)) * (1 - 0.15 * t);
+      const h2 = maxW * Math.sin(Math.PI * Math.pow(t2, 0.62)) * (1 - 0.15 * t2);
+      for (const sg of [-1, 1]) {
+        ln(at(t, hw * sg), at(t2, h2 * sg), mix(STEM_EDGE, VIVID_RED, t * 0.9), 0.36, at(t * 0.25, hw * sg * 0.12), at(t2 * 0.25, h2 * sg * 0.12));
+      }
+      if (j > 1 && j < 19 && j % 3 === 0) {
+        for (const sg of [-1, 1]) {
+          ln(at(t, 0), at(Math.min(1, t + 0.12), hw * sg * 0.88), STEM_EDGE, 0.28);
+        }
+      }
+    }
+    ln(petEnd, at(0.98, 0), mix(STEM_EDGE, BRIGHT_RED, 0.6), 0.46, petEnd, at(0.25, 0));
+    UT = -9;
+  }
+
+  // ==================== CONSTRUCCIÓN DE LA ESCENA ====================
+
+  // ACTO 1: Tallo grueso con espinas creciendo desde abajo (t = 0.0 -> 1.05s)
+  const MAIN_STEM = spline([
+    [-0.14, PY, 0.02],
+    [-0.10, -0.96, 0.01],
+    [-0.08, -0.58, 0.0],
+    [-0.11, -0.22, -0.01],
+    [-0.12, 0.05, 0.0]
+  ]);
+  thornyStem(MAIN_STEM, 0.0, 1.02, 0.032);
+
+  // Dos hojas fieles a la foto:
+  // Izquierda baja apuntando arriba-izquierda (aprox 10 en punto)
+  sketchLeaf(MAIN_STEM[Math.floor(0.22 * MAIN_STEM.length)], [-0.72, 0.72, -0.08], 0.62, 0.17, 0.42);
+  // Derecha apuntando horizontalmente a la derecha (aprox 3 en punto)
+  sketchLeaf(MAIN_STEM[Math.floor(0.32 * MAIN_STEM.length)], [0.96, 0.18, -0.05], 0.66, 0.145, 0.56);
+
+  // ACTO 2 & 3: Rosa principal exactamente con la forma del dibujo
+  sketchRose([-0.10, 0.28, 0.0], 1.18, 1.05, 1.1);
+
+  // Cortinas de humo y resplandor rojizo lejano en el horizonte
+  for (let layer = 0; layer < 3; layer++) {
+    const z = 4.5 + layer * 0.7, sh = layer * 1.7;
+    for (let x = -4.2; x < 4.2; x += 0.01) {
+      const base = -0.95 + 0.32 * Math.sin(x * 0.6 + sh) + layer * 0.2;
+      const h = (1.3 + 1.2 * Math.pow(Math.sin(x * 0.9 + sh * 1.3), 2)) * (1 - layer * 0.12);
+      const k = Math.min(1, 0.4 + 0.45 * Math.pow(Math.sin(x * 1.7 + sh), 2));
+      const c0 = mix([0.55, 0.03, 0.03], [0.85, 0.14, 0.02], Math.pow(Math.sin(x * 0.5 + sh), 2));
+      const c1 = [0.16, 0.008, 0.01];
+      const ph = R(), b = 0.4 + R() * 1.5 + layer * 0.3, y0 = base + (R() - 0.5) * 0.05;
+      L.push(x, y0, z, c0[0], c0[1], c0[2], -5 - 0.9 * k, 1, ph, b,
+             x, y0 + h, z, c1[0], c1[1], c1[2], -5, 1, ph, b);
+      L2.push(x, y0, z, -9, x, y0 + h, z, -9);
+    }
+  }
+
+  // Estrellas cálidas y luna roja de fondo
+  for (let i = 0; i < 1400; i++) {
+    B = R() * 0.6;
+    pt([(R() - 0.5) * 9, -0.3 + R() * 3.6, 5.6 + R() * 0.8], mix([1, 0.72, 0.6], [1, 0.95, 0.88], R()), 0.9 + R() * 1.2, 0.28 + R() * 0.5);
+  }
+  const MOON = [0.82, 1.15, 3.55];
+  B = 0;
+  gp(MOON, [0.5, 0.05, 0.03], 540, 0.42);
+  gp(MOON, [0.95, 0.35, 0.14], 230, 0.32);
+  for (let i = 0; i < 2000; i++) {
+    const a = R() * 6.2832, r = Math.sqrt(R()) * 0.52;
+    const p = add(MOON, [Math.cos(a) * r, Math.sin(a) * r, 0]);
+    const cr = Math.sin(p[0] * 9 + 1) * Math.sin(p[1] * 11) > 0.35;
+    B = 0.05 + R() * 0.5;
+    pt(p, cr ? [0.42, 0.07, 0.05] : mix([0.95, 0.55, 0.36], [1, 0.88, 0.7], R()), 1.5, 0.82);
+  }
+
+  // Suelo espejado oscuro con resplandor de brasa
+  for (let i = 0; i < 7500; i++) {
+    const r = Math.pow(R(), 0.6) * 3.3, a = R() * 6.2832;
+    B = R() * 0.4;
+    pt([Math.cos(a) * r, PY, Math.sin(a) * r * 0.9 + 0.5], mix([0.04, 0.005, 0.005], [0.28, 0.03, 0.02], R() * Math.exp(-r * 0.55)), 1.15 + R() * 0.7, 0.9);
+  }
+  for (let i = 0; i < 380; i++) {
+    const r = Math.pow(R(), 0.7) * 2.8, a = R() * 6.2832;
+    B = R() * 0.5;
+    gp([Math.cos(a) * r, PY, Math.sin(a) * r * 0.9 + 0.5], [0.45, 0.04, 0.02], 42 + R() * 40, 0.04);
+  }
+
+  // Ondas en el agua (-4)
+  for (let k = 0; k < 10; k++) {
+    const c = [(R() - 0.5) * 2.4, PY, -0.1 + R() * 1.8], ph = R();
+    for (let j = 0; j < 64; j++) put(c, EMBER_ORG, 2, -4 - j / 64 * 0.62832, 1.4 + R(), ph);
+  }
+  // Cenizas ardientes cayendo (-2)
+  for (let i = 0; i < 160; i++) put([(R() - 0.5) * 2.8, 0, -0.3 + R() * 2.0], mix(VIVID_RED, EMBER_ORG, R()), 2.1 + R() * 1.2, -2, 3.6 + R() * 2);
+  // Chispas flotantes (-3)
+  for (let i = 0; i < 95; i++) put([(R() - 0.5) * 2.6, PY + 0.35 + R() * 1.5, -0.3 + R() * 1.6], mix(EMBER_ORG, FLAME_GLD, R()), 2.1 + R() * 1.3, -3, 3.2 + R() * 2);
+  // Brasas / chispas subiendo rápido desde la rosa al arder (-1)
+  for (let i = 0; i < 380; i++) {
+    const a = R() * 6.2832, r = 0.06 + R() * 0.58;
+    const rad = i > 280 ? 0.3 + R() * 1.2 : r;
+    B = 3.0 + R() * 2.6;
+    pt([-0.10 + Math.cos(a) * rad, 0.1 + R() * 1.8, Math.sin(a) * rad * 0.85], mix(VIVID_RED, FLAME_HOT, R()), 1.8 + R() * 1.6, -1);
+  }
+
+  // ==================== SHADERS WEBGL ====================
+  const vs = `
+    attribute vec3 aP;
+    attribute vec4 aC;
+    attribute vec2 aS;
+    attribute float aB;
+    attribute vec4 aQ;
+    uniform float uT, uYaw, uPitch, uAsp, uDpr, uF, uRef, uZoom;
+    varying vec4 vC;
+    const float PY = -1.3;
+
+    void main() {
+      float op = clamp((uT - aQ.w) / 2.2, 0.0, 1.0);
+      op = op * op * (3.0 - 2.0 * op);
+      vec3 p = mix(aQ.xyz, aP, op);
+      float al = aC.a;
+      float sz = aS.x;
+      vec3 col = aC.rgb;
+
+      float burn = smoothstep(2.9, 4.3, uT);
+
+      float hw = max(aP.y + 1.6, 0.0) * 0.5;
+      vec3 sw = vec3(sin(uT * 0.9 + aP.y * 0.9) * 0.012 * hw * hw, 0.0, cos(uT * 0.7 + aP.x * 0.7) * 0.01 * hw * hw);
+
+      if (al < -5.9) {
+        float ft = (-al - 6.0);
+        float ph = aS.y * 6.2832;
+        float speed = 3.6 + 2.2 * fract(aS.y * 13.7);
+        float flicker = sin(uT * speed - ft * 6.5 + ph) * 0.5 + sin(uT * (speed * 1.7) - ft * 10.0 + ph * 2.1) * 0.5;
+        float rise = mod(uT * (0.55 + 0.35 * fract(aS.y * 7.1)) + aS.y, 1.0);
+        p.x += flicker * (0.04 + 0.12 * ft) + sin(uT * 2.1 + ph) * 0.03 * ft;
+        p.z += cos(uT * speed * 0.8 - ft * 5.5 + ph) * (0.03 + 0.09 * ft);
+        p.y += rise * 0.25 * ft + flicker * 0.04 * ft;
+        float fAlpha = (1.0 - ft * 0.82) * (0.65 + 0.35 * sin(uT * 8.0 + ph * 5.0 - ft * 9.0));
+        al = fAlpha * burn;
+        sz *= 0.85 + 0.5 * (1.0 - ft) * (0.5 + 0.5 * flicker);
+        col = mix(col, vec3(1.0, 0.85, 0.35), (1.0 - ft) * 0.35 * (0.5 + 0.5 * flicker));
+      } else if (al <= -4.95) {
+        float k = (-al - 5.0) / 0.9;
+        p.x += sin(uT * 0.35 + aP.x * 0.8) * 0.22 + sin(uT * 0.9 + aP.y * 2.0 + aP.x * 3.0) * 0.03;
+        p.z += cos(uT * 0.25 + aP.x * 0.6) * 0.2;
+        al = k * (0.5 + 0.5 * sin(uT * 0.6 + aP.x * 1.4 + aP.z)) * (0.45 + 0.55 * burn);
+      } else if (al < -3.5) {
+        float ang = (-al - 4.0) * 10.0;
+        float Tp = 4.0 + fract(aS.y * 5.3) * 3.0;
+        float age = mod(uT + aS.y * 20.0, Tp);
+        float r = 0.02 + 0.2 * age;
+        p.x += cos(ang) * r;
+        p.z += sin(ang) * r * 0.9;
+        al = max(0.0, 1.0 - age / 2.6) * 0.7;
+      } else if (al < -2.5) {
+        p += vec3(
+          sin(uT * 0.31 + aS.y * 20.0) * 0.35 + sin(uT * 0.9 + aS.y * 7.0) * 0.05,
+          sin(uT * 0.47 + aS.y * 13.0) * 0.15,
+          cos(uT * 0.27 + aS.y * 17.0) * 0.3
+        );
+        al = 0.95 * (0.35 + 0.65 * burn);
+      } else if (al < -1.5) {
+        float Tp = 7.0 + fract(aS.y * 3.7) * 5.0;
+        float tt = mod(uT + aS.y * 40.0, Tp);
+        p.y = 1.9 - tt * 0.36;
+        p.x += sin(uT * 0.8 + aS.y * 20.0) * 0.2 + tt * 0.04;
+        p.z += cos(uT * 0.6 + aS.y * 11.0) * 0.12;
+        al = smoothstep(0.0, 1.0, tt) * smoothstep(PY, PY + 0.35, p.y) * burn;
+      } else if (al < 0.0) {
+        al = 1.0;
+        float sp = 0.26 + 0.28 * fract(aS.y * 7.31);
+        float yy = mod(p.y - PY + uT * sp, 3.2);
+        p.y = yy + PY;
+        p.x += sin(uT * 1.4 + aS.y * 20.0) * 0.16 * yy * 0.5;
+        p.z += cos(uT * 1.1 + aS.y * 13.0) * 0.14;
+        al *= smoothstep(3.2, 2.0, yy) * smoothstep(0.0, 0.25, yy) * burn;
+      } else {
+        p += sw;
+        if (al > 1.2) {
+          float pulse = 0.55 + 0.45 * sin(uT * 7.5 + aS.y * 25.0 + aP.y * 12.0);
+          col = mix(col, vec3(1.0, 0.62, 0.12), burn * pulse * 0.65);
+          col = mix(col, vec3(1.0, 0.92, 0.55), burn * pow(pulse, 3.0) * 0.38);
+          al = 1.0;
+        }
+      }
+
+      if (uRef > 0.5) {
+        if (aP.y < PY + 0.02 || aP.z > 2.2) al = 0.0;
+        p.y = 2.0 * PY - p.y;
+        p.x += sin(p.y * 22.0 + uT * 1.3) * 0.012;
+        al *= 0.44;
+      }
+
+      p.y += 0.02;
+      float cy = cos(uYaw), sy = sin(uYaw);
+      p = vec3(cy * p.x + sy * p.z, p.y, -sy * p.x + cy * p.z);
+      float cp = cos(uPitch), sp = sin(uPitch);
+      p = vec3(p.x, cp * p.y - sp * p.z, sp * p.y + cp * p.z);
+
+      float w = p.z + uZoom;
+      float zn = clamp((w - 1.0) / 7.0, 0.0, 1.0) * 2.0 - 1.0;
+      gl_Position = vec4(p.x * uF / uAsp, p.y * uF, zn * w, w);
+
+      float g = clamp((uT - aB) / 0.55, 0.0, 1.0);
+      gl_PointSize = sz * uDpr * 3.4 / max(w, 0.5) * g * (1.0 + 0.65 * sin(g * 3.1416));
+
+      float tw = 0.86 + 0.14 * sin(uT * 2.1 + aS.y * 6.283);
+      if (aC.a < 0.0 && aC.a > -5.9) tw = 0.45 + 0.55 * abs(sin(uT * 2.4 + aS.y * 40.0));
+      if (aC.a < -5.9) tw = 1.0;
+
+      float fog = clamp(1.4 - (w - uZoom) * 0.26, 0.4, 1.0);
+      vec3 finalCol = col * fog + (1.0 - g) * vec3(0.95, 0.14, 0.04);
+      if (uRef > 0.5) finalCol *= vec3(1.0, 0.62, 0.42);
+      vC = vec4(finalCol, al * tw * g);
+    }
+  `;
+
+  const fs = `
+    precision mediump float;
+    varying vec4 vC;
+    uniform float uPt;
+    void main() {
+      float a = 1.0;
+      if (uPt > 1.5) {
+        float d = length(gl_PointCoord - 0.5);
+        a = max(0.0, 1.0 - d * 2.0);
+        a *= a;
+      } else if (uPt > 0.5) {
+        float d = length(gl_PointCoord - 0.5);
+        if (d > 0.5) discard;
+        a = smoothstep(0.5, 0.28, d);
+      }
+      if (vC.a < 0.003) discard;
+      gl_FragColor = vec4(vC.rgb, vC.a * a);
+    }
+  `;
+
+  const compile = (type, src) => {
+    const o = gl.createShader(type);
+    gl.shaderSource(o, src);
+    gl.compileShader(o);
+    return o;
+  };
+  const pg = gl.createProgram();
+  gl.attachShader(pg, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(pg, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(pg);
+  gl.useProgram(pg);
+
+  const U = {};
+  ['uT', 'uYaw', 'uPitch', 'uAsp', 'uDpr', 'uF', 'uPt', 'uRef', 'uZoom']
+    .forEach(k => U[k] = gl.getUniformLocation(pg, k));
+
+  const A = {
+    P: gl.getAttribLocation(pg, 'aP'),
+    C: gl.getAttribLocation(pg, 'aC'),
+    S: gl.getAttribLocation(pg, 'aS'),
+    B: gl.getAttribLocation(pg, 'aB'),
+    Q: gl.getAttribLocation(pg, 'aQ')
+  };
+
+  const mkBuf = data => {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    return b;
+  };
+  const bind = (b, q) => {
+    gl.bindBuffer(gl.ARRAY_BUFFER, q);
+    gl.enableVertexAttribArray(A.Q);
+    gl.vertexAttribPointer(A.Q, 4, gl.FLOAT, false, 16, 0);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    const stride = 40;
+    gl.enableVertexAttribArray(A.P);
+    gl.vertexAttribPointer(A.P, 3, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(A.C);
+    gl.vertexAttribPointer(A.C, 4, gl.FLOAT, false, stride, 12);
+    gl.enableVertexAttribArray(A.S);
+    gl.vertexAttribPointer(A.S, 2, gl.FLOAT, false, stride, 28);
+    gl.enableVertexAttribArray(A.B);
+    gl.vertexAttribPointer(A.B, 1, gl.FLOAT, false, stride, 36);
+  };
+
+  const qS = mkBuf(new Float32Array(S2)), bS = mkBuf(new Float32Array(S)), nS = S.length / 10;
+  const qL = mkBuf(new Float32Array(L2)), bL = mkBuf(new Float32Array(L)), nL = L.length / 10;
+  const qG = mkBuf(new Float32Array(G2)), bG = mkBuf(new Float32Array(G)), nG = G.length / 10;
+
+  // ==================== INTERACCIÓN SILENCIOSA ====================
+  let mx = 0, my = 0;
+  let dragYaw = 0, dragPitch = 0, dragging = false, lastX = 0, lastY = 0;
+  let yaw = 0, pitch = -0.14, zoom = 4.6, targetZoom = 4.6;
+  let paused = false, t = 0, last = performance.now();
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reduce) t = 10;
+
+  cv.addEventListener('pointerdown', e => {
+    dragging = true;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    cv.setPointerCapture(e.pointerId);
+  });
+  cv.addEventListener('pointermove', e => {
+    mx = e.clientX / innerWidth - 0.5;
+    my = e.clientY / innerHeight - 0.5;
+    if (dragging) {
+      dragYaw += (e.clientX - lastX) * 0.006;
+      dragPitch = Math.max(-0.9, Math.min(0.75, dragPitch + (e.clientY - lastY) * 0.005));
+      lastX = e.clientX;
+      lastY = e.clientY;
+    }
+  });
+  cv.addEventListener('pointerup', () => { dragging = false; });
+  cv.addEventListener('pointercancel', () => { dragging = false; });
+  cv.addEventListener('wheel', e => {
+    e.preventDefault();
+    targetZoom = Math.max(2.4, Math.min(7.0, targetZoom + e.deltaY * 0.0025));
+  }, { passive: false });
+
+  addEventListener('keydown', e => {
+    if (e.code === 'Space') { paused = !paused; e.preventDefault(); }
+    if (e.code === 'KeyR') { t = 0; paused = false; }
+  });
+
+  const resize = () => {
+    const dpr = Math.min(devicePixelRatio || 1, 2);
+    cv.width = innerWidth * dpr;
+    cv.height = innerHeight * dpr;
+    gl.viewport(0, 0, cv.width, cv.height);
+  };
+  addEventListener('resize', resize);
+  resize();
+
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  gl.enable(gl.BLEND);
+
+  function render() {
+    const dpr = Math.min(devicePixelRatio || 1, 2);
+    const asp = cv.width / cv.height;
+    const tYaw = 0.22 * Math.sin(t * 0.14) + dragYaw + (dragging ? 0 : mx * 1.35);
+    const tPitch = -0.14 + dragPitch + (dragging ? 0 : my * 0.35);
+
+    yaw += (tYaw - yaw) * 0.06;
+    pitch += (tPitch - pitch) * 0.06;
+    zoom += (targetZoom - zoom) * 0.08;
+
+    gl.uniform1f(U.uDpr, dpr);
+    gl.uniform1f(U.uT, t);
+    gl.uniform1f(U.uYaw, yaw);
+    gl.uniform1f(U.uPitch, pitch);
+    gl.uniform1f(U.uAsp, asp);
+    gl.uniform1f(U.uZoom, zoom);
+    gl.uniform1f(U.uF, Math.min(2.05, 2.2 * asp));
+
+    gl.clearColor(0, 0, 0, 1);
+    gl.depthMask(true);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    for (const rf of [1, 0]) {
+      gl.uniform1f(U.uRef, rf);
+      gl.depthMask(true);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.uniform1f(U.uPt, 1);
+      bind(bS, qS);
+      gl.drawArrays(gl.POINTS, 0, nS);
+
+      gl.depthMask(false);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+      gl.uniform1f(U.uPt, 0);
+      bind(bL, qL);
+      gl.drawArrays(gl.LINES, 0, nL);
+
+      gl.uniform1f(U.uPt, 2);
+      bind(bG, qG);
+      gl.drawArrays(gl.POINTS, 0, nG);
+    }
+  }
+
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (!paused && !reduce) t += dt;
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
